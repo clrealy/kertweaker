@@ -359,8 +359,24 @@ pub fn download(
     Ok(dest)
 }
 
-/// Unpack a kernel tarball and return the extracted tree.
+/// Unpack a Linux kernel tarball and return the extracted tree.
 pub fn extract(tarball: &Path, dest_dir: &Path, log: &mut dyn FnMut(&str)) -> io::Result<PathBuf> {
+    extract_with(tarball, dest_dir, log, &is_kernel_tree)
+}
+
+/// Unpack a source tarball and return the extracted tree.
+///
+/// `is_tree` decides what counts as the tree we were looking for, because the
+/// answer differs by platform: a Linux tree has `Kbuild` and `kernel/`, an XNU
+/// tree has `config/MASTER` and `osfmk/`. Everything else about unpacking -
+/// reusing an existing extraction, falling back to whatever directory the
+/// archive actually created - is the same either way.
+pub fn extract_with(
+    tarball: &Path,
+    dest_dir: &Path,
+    log: &mut dyn FnMut(&str),
+    is_tree: &dyn Fn(&Path) -> bool,
+) -> io::Result<PathBuf> {
     fs::create_dir_all(dest_dir)?;
     let stem = tarball
         .file_name()
@@ -371,7 +387,7 @@ pub fn extract(tarball: &Path, dest_dir: &Path, log: &mut dyn FnMut(&str)) -> io
         })
         .unwrap_or_default();
     let expected = dest_dir.join(&stem);
-    if expected.is_dir() && is_kernel_tree(&expected) {
+    if expected.is_dir() && is_tree(&expected) {
         log(&format!("Reusing extracted tree at {}", expected.display()));
         return Ok(expected);
     }
@@ -389,19 +405,20 @@ pub fn extract(tarball: &Path, dest_dir: &Path, log: &mut dyn FnMut(&str)) -> io
             String::from_utf8_lossy(&out.stderr).trim()
         )));
     }
-    if is_kernel_tree(&expected) {
+    if is_tree(&expected) {
         return Ok(expected);
     }
-    // Fall back to whatever kernel-looking directory appeared.
+    // Fall back to whatever matching directory appeared. GitHub's tag
+    // archives, for instance, unpack to `<repo>-<tag>`, not `<tag>`.
     let mut entries: Vec<PathBuf> = fs::read_dir(dest_dir)?
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.is_dir() && is_kernel_tree(p))
+        .filter(|p| p.is_dir() && is_tree(p))
         .collect();
     entries.sort();
     entries
         .pop()
-        .ok_or_else(|| io::Error::other("no kernel tree found after extraction"))
+        .ok_or_else(|| io::Error::other("no source tree found after extraction"))
 }
 
 #[cfg(test)]

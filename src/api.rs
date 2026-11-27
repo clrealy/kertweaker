@@ -11,8 +11,9 @@ use crate::catalog;
 use crate::http::{self, Reply, Request, Response};
 use crate::json::{self, Json};
 use crate::kconfig::{self, Config};
+use crate::platform::Platform;
 use crate::recipe::{self, Recipe};
-use crate::{software, sources, system};
+use crate::{darwin, software, sources, system};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -177,27 +178,52 @@ pub fn handle(app: &Arc<App>, req: &Request) -> Reply {
 
     let segments: Vec<&str> = path.trim_start_matches("/api/").split('/').collect();
     match (method, segments.as_slice()) {
-        ("GET", ["system"]) => ok(system::describe(&app.workdir)),
-        ("GET", ["catalog"]) => {
-            let mut doc = catalog::to_json();
-            if let Json::Obj(pairs) = &mut doc {
-                pairs.push((
-                    "software".to_string(),
-                    software::to_json(system::package_family()),
-                ));
+        ("GET", ["platforms"]) => ok(crate::platform::to_json()),
+        ("GET", ["system"]) => match query_platform(req) {
+            Err(e) => fail(400, e),
+            Ok(Platform::Linux) => ok(system::describe(&app.workdir)),
+            Ok(Platform::Darwin) => ok(darwin::system::describe(&app.workdir)),
+        },
+        ("GET", ["catalog"]) => match query_platform(req) {
+            Err(e) => fail(400, e),
+            Ok(platform) => {
+                let mut doc = match platform {
+                    Platform::Linux => catalog::to_json(),
+                    Platform::Darwin => darwin::catalog::to_json(),
+                };
+                if let Json::Obj(pairs) = &mut doc {
+                    pairs.push(("platform".to_string(), Json::s(platform.as_str())));
+                    // Software rides along with a Linux kernel only: an app is
+                    // not part of any kernel, and on Darwin not even its
+                    // requirements are something XNU options can supply.
+                    if platform == Platform::Linux {
+                        pairs.push((
+                            "software".to_string(),
+                            software::to_json(system::package_family()),
+                        ));
+                    }
+                }
+                ok(doc)
             }
-            ok(doc)
-        }
+        },
         ("GET", ["preload"]) => ok(match &app.preload {
             Some((r, warnings)) => recipe::to_state_json(r, warnings),
             None => Json::Null,
         }),
         ("POST", ["kernelfile", "import"]) => with_body(req, import_kernel_file),
         ("POST", ["kernelfile", "export"]) => with_body(req, export_kernel_file),
-        ("GET", ["releases"]) => ok(sources::releases(&app.workdir)),
-        ("GET", ["trees"]) => ok(Json::arr(sources::local_trees(
-            &sources::default_search_dirs(&app.workdir),
-        ))),
+        ("GET", ["releases"]) => match query_platform(req) {
+            Err(e) => fail(400, e),
+            Ok(Platform::Linux) => ok(sources::releases(&app.workdir)),
+            Ok(Platform::Darwin) => ok(darwin::xnu::releases(&app.workdir)),
+        },
+        ("GET", ["trees"]) => match query_platform(req) {
+            Err(e) => fail(400, e),
+            Ok(Platform::Linux) => ok(Json::arr(sources::local_trees(
+                &sources::default_search_dirs(&app.workdir),
+            ))),
+            Ok(Platform::Darwin) => ok(Json::arr(darwin_trees(&app.workdir))),
+        },
         ("POST", ["preview"]) => with_body(req, |body| preview(app, body)),
         ("POST", ["build"]) => with_body(req, |body| start_build(app, body)),
         ("GET", ["jobs"]) => ok(Json::arr(
@@ -266,11 +292,51 @@ pub fn handle(app: &Arc<App>, req: &Request) -> Reply {
     }
 }
 
+/// Which platform a request body is about. Absent means Linux, which keeps
+/// every page and script written before Darwin support existed working.
+fn body_platform(body: &Json) -> Result<Platform, String> {
+    match body.get("platform").and_then(Json::as_str) {
+        None | Some("") => Ok(Platform::Linux),
+        Some(p) => Platform::parse(p).ok_or_else(|| format!("unknown platform {p:?}")),
+    }
+}
+
 fn with_body(req: &Request, f: impl FnOnce(&Json) -> Reply) -> Reply {
     match json::parse(&req.body_text()) {
         Ok(body) => f(&body),
         Err(e) => fail(400, format!("invalid JSON body: {e}")),
     }
+}
+
+/// `?platform=darwin` on a GET. Absent means Linux.
+fn query_platform(req: &Request) -> Result<Platform, String> {
+    match req.query.get("platform").map(String::as_str) {
+        None | Some("") => Ok(Platform::Linux),
+        Some(p) => Platform::parse(p).ok_or_else(|| format!("unknown platform {p:?}")),
+    }
+}
+
+/// XNU trees on disk, in the same places a Linux tree would be looked for.
+fn darwin_trees(workdir: &Path) -> Vec<Json> {
+    let mut out = Vec::new();
+    for dir in sources::default_search_dirs(workdir) {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut paths: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir() && darwin::xnu::is_xnu_tree(p))
+            .collect();
+        paths.sort();
+        for path in paths {
+            out.push(Json::obj(vec![
+                ("path", Json::s(path.to_string_lossy())),
+                ("version", Json::opt_s(darwin::xnu::tree_version(&path))),
+            ]));
+        }
+    }
+    out
 }
 
 // --------------------------------------------------------------------- preview
@@ -369,7 +435,191 @@ fn load_base(base: &Base, tree: Option<&Path>) -> Result<(Config, String), Strin
     }
 }
 
-fn preview(_app: &Arc<App>, body: &Json) -> Reply {
+fn preview(app: &Arc<App>, body: &Json) -> Reply {
+    match body_platform(body) {
+        Err(e) => fail(400, e),
+        Ok(Platform::Linux) => preview_linux(app, body),
+        Ok(Platform::Darwin) => preview_darwin(app, body),
+    }
+}
+
+/// What a Darwin selection would change, and what it would take to apply it.
+///
+/// The shape mirrors the Linux preview so the page can render both with one
+/// code path, plus the two things only Darwin has: the commands that would
+/// apply the change, and which scope each key belongs to - because "this
+/// happens now", "this happens at the next boot" and "this needs a compiler"
+/// are not details a person should have to infer from a key name.
+fn preview_darwin(_app: &Arc<App>, body: &Json) -> Reply {
+    let selections = body.string_map("selections");
+    let extra = body.str_or("extra", "");
+    let mut resolved = darwin::resolve(&selections, extra);
+    for line in darwin::tunables::fragment_errors(extra) {
+        resolved.notes.push(catalog::Note {
+            tweak: catalog::EXTRA.into(),
+            level: "error".into(),
+            text: format!(
+                "{line:?} is not a tunable, so it is ignored. Lines look like \
+                 `sysctl:kern.maxfiles=65536` or `xnu:CONFIG_DTRACE=y`."
+            ),
+        });
+    }
+
+    let tree = local_tree(body).filter(|p| darwin::xnu::is_xnu_tree(p));
+    let arch = darwin::xnu::Arch::host();
+    let wants_xnu = resolved
+        .fragment
+        .iter()
+        .any(|(k, _)| darwin::tunables::scope_of(k) == Some(darwin::tunables::Scope::Master));
+    if wants_xnu && tree.is_none() {
+        resolved.notes.push(catalog::Note {
+            tweak: "xnu".into(),
+            level: "caution".into(),
+            text: "This selection includes XNU build options, which need an XNU source \
+                   tree. Choose or download one on the Start page, or those options \
+                   will have nothing to apply to."
+                .into(),
+        });
+    }
+
+    let on_mac = Platform::Darwin.is_host();
+    let mut base = if on_mac {
+        darwin::tunables::Settings::from_host()
+    } else {
+        darwin::tunables::Settings::new()
+    };
+    if let Some(tree) = &tree {
+        let master = darwin::xnu::tree_settings(tree, arch);
+        for key in master.keys().cloned().collect::<Vec<String>>() {
+            if let Some(v) = master.raw(&key) {
+                base.set(&key, v.clone());
+            }
+        }
+    }
+
+    let mut next = base.clone();
+    next.merge(&resolved.fragment);
+    let changes = darwin::tunables::diff(&base, &next);
+    let already = resolved.fragment.len().saturating_sub(changes.len());
+    let steps = darwin::tunables::steps(&base, &resolved.fragment);
+
+    let scope_rows: Vec<Json> = darwin::tunables::scopes_touched(&resolved.fragment)
+        .iter()
+        .map(|scope| {
+            let count = resolved
+                .fragment
+                .iter()
+                .filter(|(k, _)| darwin::tunables::scope_of(k) == Some(*scope))
+                .count();
+            let mut row = match scope.to_json() {
+                Json::Obj(pairs) => pairs,
+                _ => Vec::new(),
+            };
+            row.push(("count".to_string(), Json::u(count)));
+            Json::Obj(row)
+        })
+        .collect();
+
+    ok(Json::obj(vec![
+        ("platform", Json::s("darwin")),
+        (
+            "resolved",
+            resolved.to_json_with(darwin::tunables::format_line),
+        ),
+        ("scopes", Json::arr(scope_rows)),
+        (
+            "steps",
+            Json::arr(steps.iter().map(darwin::tunables::Step::to_json).collect()),
+        ),
+        (
+            "sysctl_conf",
+            Json::s(darwin::tunables::sysctl_conf_text(&resolved.fragment)),
+        ),
+        (
+            "base",
+            Json::obj(vec![
+                ("available", Json::b(!base.is_empty())),
+                (
+                    "description",
+                    Json::s(if on_mac {
+                        format!(
+                            "this machine ({} sysctls, {} boot-args)",
+                            base.count_in(darwin::tunables::Scope::Sysctl),
+                            base.count_in(darwin::tunables::Scope::BootArg)
+                        )
+                    } else {
+                        format!(
+                            "nothing to read: this is {}, not a Mac",
+                            crate::platform::host().label()
+                        )
+                    }),
+                ),
+                ("symbols", Json::u(base.len())),
+                (
+                    "enabled",
+                    Json::u(base.count_in(darwin::tunables::Scope::Sysctl)),
+                ),
+                (
+                    "modules",
+                    Json::u(base.count_in(darwin::tunables::Scope::Master)),
+                ),
+            ]),
+        ),
+        ("change_count", Json::u(changes.len())),
+        ("already_set", Json::u(already)),
+        (
+            "changes",
+            Json::arr(
+                changes
+                    .iter()
+                    .take(MAX_DIFF_ROWS)
+                    .map(|c| {
+                        Json::obj(vec![
+                            ("symbol", Json::s(c.symbol.clone())),
+                            ("kind", Json::s(c.kind().as_str())),
+                            (
+                                "scope",
+                                Json::opt_s(
+                                    darwin::tunables::scope_of(&c.symbol).map(|s| s.prefix()),
+                                ),
+                            ),
+                            (
+                                "before",
+                                Json::opt_s(
+                                    c.present_before.then(|| {
+                                        darwin::tunables::format_line(&c.symbol, &c.before)
+                                    }),
+                                ),
+                            ),
+                            (
+                                "after",
+                                Json::s(darwin::tunables::format_line(&c.symbol, &c.after)),
+                            ),
+                            (
+                                "tweak",
+                                Json::s(
+                                    resolved.origin.get(&c.symbol).cloned().unwrap_or_default(),
+                                ),
+                            ),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+    ]))
+}
+
+/// The local source tree a request names, if it names one.
+fn local_tree(body: &Json) -> Option<PathBuf> {
+    let source = body.get("source")?;
+    if source.str_or("mode", "") != "local" {
+        return None;
+    }
+    let path = source.str_or("path", "").trim().to_string();
+    (!path.is_empty()).then(|| expand(&path))
+}
+
+fn preview_linux(_app: &Arc<App>, body: &Json) -> Reply {
     let selections = body.string_map("selections");
     let extra = body.str_or("extra", "");
     let apps = body.str_list("software");
@@ -390,13 +640,7 @@ fn preview(_app: &Arc<App>, body: &Json) -> Reply {
         software::available(family, p)
     });
 
-    let tree = match body.get("source") {
-        Some(s) if s.str_or("mode", "") == "local" && !s.str_or("path", "").trim().is_empty() => {
-            Some(expand(s.str_or("path", "").trim()))
-        }
-        _ => None,
-    };
-
+    let tree = local_tree(body);
     let loaded = parse_base(body).and_then(|b| load_base(&b, tree.as_deref()));
     if let Ok((base, _)) = &loaded {
         // A monolithic base turns every "=m" request into "=y". Say so up
@@ -422,6 +666,7 @@ fn preview(_app: &Arc<App>, body: &Json) -> Reply {
     }
 
     let mut pairs = vec![
+        ("platform", Json::s("linux")),
         ("resolved", resolved.to_json()),
         ("software_plan", plan.to_json()),
     ];
@@ -486,6 +731,114 @@ fn start_build(app: &Arc<App>, body: &Json) -> Reply {
             "a build is already running - cancel it or wait for it to finish",
         );
     }
+    match body_platform(body) {
+        Err(e) => fail(400, e),
+        Ok(Platform::Linux) => start_build_linux(app, body),
+        Ok(Platform::Darwin) => start_build_darwin(app, body),
+    }
+}
+
+/// Start a Darwin job: apply tunables, build XNU, or both.
+fn start_build_darwin(app: &Arc<App>, body: &Json) -> Reply {
+    if let Some(why) = crate::platform::build_blocker(Platform::Darwin) {
+        return fail(400, why);
+    }
+    let selections = body.string_map("selections");
+    let extra = body.str_or("extra", "").to_string();
+    let resolved = darwin::resolve(&selections, &extra);
+    if !resolved.unknown.is_empty() {
+        return fail(
+            400,
+            format!("unknown tweaks: {}", resolved.unknown.join(", ")),
+        );
+    }
+    if resolved.fragment.is_empty() {
+        return fail(400, "nothing is selected, so there is nothing to do");
+    }
+    if resolved.risk == catalog::Risk::Risky && !body.bool_or("accept_risk", false) {
+        return fail(
+            400,
+            "this selection includes risky options - confirm that you accept the risk",
+        );
+    }
+
+    // An XNU source is needed only when something actually compiles.
+    let wants_xnu = resolved
+        .fragment
+        .iter()
+        .any(|(k, _)| darwin::tunables::scope_of(k) == Some(darwin::tunables::Scope::Master));
+    let source = match parse_source(body) {
+        Ok(Source::Download(v)) => match darwin::xnu::normalise_tag(&v) {
+            Some(tag) => Source::Download(tag),
+            None => {
+                return fail(
+                    400,
+                    format!("{v:?} is not an XNU tag - they look like xnu-10063.101.15"),
+                )
+            }
+        },
+        Ok(Source::Local(p)) => {
+            if !darwin::xnu::is_xnu_tree(&p) {
+                return fail(400, format!("{} is not an XNU source tree", p.display()));
+            }
+            Source::Local(p)
+        }
+        Ok(s) => s,
+        // No source given is fine as long as nothing needs one.
+        Err(_) if !wants_xnu => Source::None,
+        Err(e) => return fail(400, e),
+    };
+    if wants_xnu && matches!(source, Source::None) {
+        return fail(
+            400,
+            "this selection includes XNU build options, so it needs an XNU source \
+             tree or a tag to download",
+        );
+    }
+
+    let machine = match body.get("machine").and_then(Json::as_str) {
+        None | Some("") => None,
+        Some(m) if darwin::xnu::valid_machine(m) => Some(m.to_ascii_lowercase()),
+        Some(m) => {
+            return fail(
+                400,
+                format!(
+                    "{m:?} is not a machine config - expected a word such as `none` or `t8103`"
+                ),
+            )
+        }
+    };
+
+    let jobs = body
+        .get("jobs")
+        .and_then(Json::as_usize)
+        .unwrap_or_else(system::suggested_jobs)
+        .clamp(1, 256);
+
+    let req = build::Request {
+        platform: Platform::Darwin,
+        source,
+        base: match parse_base(body) {
+            Ok(b) => b,
+            Err(e) => return fail(400, e),
+        },
+        selections,
+        extra,
+        jobs,
+        clean: body.bool_or("clean", false),
+        // `install` on Darwin means "actually run the sysctl and nvram
+        // commands", and it still needs root. A kernel is never installed.
+        install: body.bool_or("install", false),
+        config_only: body.bool_or("config_only", false),
+        workdir: app.workdir.clone(),
+        machine,
+        ..build::Request::default()
+    };
+    let job = app.registry.start(req);
+    ok(Json::obj(vec![("id", Json::s(job.id.clone()))]))
+}
+
+fn start_build_linux(app: &Arc<App>, body: &Json) -> Reply {
     let source = match parse_source(body) {
         Ok(s) => s,
         Err(e) => return fail(400, e),
@@ -544,6 +897,7 @@ fn start_build(app: &Arc<App>, body: &Json) -> Reply {
         .clamp(1, 256);
 
     let req = build::Request {
+        platform: Platform::Linux,
         source,
         base,
         selections,
@@ -559,6 +913,7 @@ fn start_build(app: &Arc<App>, body: &Json) -> Reply {
         skip_tool_check: false,
         workdir: app.workdir.clone(),
         make: build::Request::make_cmd(),
+        machine: None,
     };
     let job = app.registry.start(req);
     ok(Json::obj(vec![("id", Json::s(job.id.clone()))]))
@@ -577,6 +932,10 @@ fn import_kernel_file(body: &Json) -> Reply {
 
 /// Turn the page's current state into the text of a `.kernel` file.
 fn export_kernel_file(body: &Json) -> Reply {
+    let platform = match body_platform(body) {
+        Ok(p) => p,
+        Err(e) => return fail(400, e),
+    };
     let Some(name) = recipe::clean_name(body.str_or("name", "my-kernel")) else {
         return fail(
             400,
@@ -597,36 +956,63 @@ fn export_kernel_file(body: &Json) -> Reply {
     // (a pasted one, a file, a tree's .config) has to travel inside the file,
     // or the recipe would mean nothing anywhere else.
     let embed = body.bool_or("embed", false);
-    let tree = match body.get("source") {
-        Some(s) if s.str_or("mode", "") == "local" && !s.str_or("path", "").trim().is_empty() => {
-            Some(expand(s.str_or("path", "").trim()))
+    let tree = local_tree(body);
+    let base = match (parse_base(body), platform) {
+        (Ok(Base::Defconfig), _) => recipe::Base::Defconfig,
+        (Ok(Base::Running), _) if !embed => recipe::Base::Running,
+        // Embedding on Darwin means snapshotting what this machine has, so the
+        // recipe records the state it was written against.
+        (Ok(_), Platform::Darwin) => {
+            let settings = darwin::tunables::Settings::from_host();
+            if settings.is_empty() {
+                return fail(
+                    400,
+                    "cannot read this machine's tunables to embed - is this a Mac?",
+                );
+            }
+            let snapshot: Vec<(String, darwin::tunables::Value)> = settings
+                .in_scope(darwin::tunables::Scope::Sysctl)
+                .into_iter()
+                .chain(settings.in_scope(darwin::tunables::Scope::BootArg))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            recipe::Base::Embedded(darwin::tunables::fragment_text(&snapshot))
         }
-        _ => None,
-    };
-    let base = match parse_base(body) {
-        Ok(Base::Defconfig) => recipe::Base::Defconfig,
-        Ok(Base::Running) if !embed => recipe::Base::Running,
-        Ok(b) => match load_base(&b, tree.as_deref()) {
+        (Ok(b), Platform::Linux) => match load_base(&b, tree.as_deref()) {
             Ok((config, _)) => recipe::Base::Embedded(config.render()),
             Err(e) => return fail(400, format!("cannot read the starting config: {e}")),
         },
-        Err(e) => return fail(400, e),
+        (Err(e), _) => return fail(400, e),
     };
     let embedded = matches!(base, recipe::Base::Embedded(_));
 
-    let version = body
+    let raw_version = body
         .get("source")
         .filter(|s| s.str_or("mode", "") == "download")
-        .map(|s| s.str_or("version", "").to_string())
-        .filter(|v| sources::valid_version(v));
+        .map(|s| s.str_or("version", "").to_string());
+    let version = match platform {
+        Platform::Linux => raw_version.filter(|v| sources::valid_version(v)),
+        Platform::Darwin => raw_version.and_then(|v| darwin::xnu::normalise_tag(&v)),
+    };
+    let known = |id: &str| match platform {
+        Platform::Linux => catalog::tweak(id).is_some(),
+        Platform::Darwin => darwin::catalog::tweak(id).is_some(),
+    };
     let selections: std::collections::BTreeMap<String, String> = body
         .string_map("selections")
         .into_iter()
-        .filter(|(id, _)| catalog::tweak(id).is_some())
+        .filter(|(id, _)| known(id))
         .collect();
-    let extra = catalog::fragment_text_ordered(&kconfig::parse_fragment(body.str_or("extra", "")));
+    let raw_extra = body.str_or("extra", "");
+    let extra = match platform {
+        Platform::Linux => catalog::fragment_text_ordered(&kconfig::parse_fragment(raw_extra)),
+        Platform::Darwin => {
+            darwin::tunables::fragment_text_ordered(&darwin::tunables::parse_fragment(raw_extra))
+        }
+    };
 
     let r = Recipe {
+        platform,
         name,
         description: body.str_or("description", "").chars().take(300).collect(),
         kernel_version: version,
@@ -635,11 +1021,17 @@ fn export_kernel_file(body: &Json) -> Reply {
         extra,
         software: apps,
         packages,
-        output: match body.str_or("output", "") {
-            o @ ("image" | "deb" | "rpm") => Some(o.to_string()),
+        output: match (body.str_or("output", ""), platform) {
+            ("image", _) => Some("image".to_string()),
+            (o @ ("deb" | "rpm" | "tar"), Platform::Linux) => Some(o.to_string()),
             _ => None,
         },
         llvm: body.bool_or("llvm", false),
+        machine: body
+            .get("machine")
+            .and_then(Json::as_str)
+            .filter(|m| platform == Platform::Darwin && darwin::xnu::valid_machine(m))
+            .map(|m| m.to_ascii_lowercase()),
     };
     ok(Json::obj(vec![
         ("filename", Json::s(r.file_name())),

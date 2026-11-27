@@ -10,6 +10,7 @@ use support::{fixture, selections, Fixture};
 
 fn request(f: &Fixture, sel: BTreeMap<String, String>) -> Request {
     Request {
+        platform: kertweaker::platform::Platform::Linux,
         source: Source::Local(f.tree.clone()),
         base: Base::Defconfig,
         selections: sel,
@@ -26,6 +27,7 @@ fn request(f: &Fixture, sel: BTreeMap<String, String>) -> Request {
         skip_tool_check: true,
         workdir: f.workdir.clone(),
         make: f.make.to_string_lossy().into_owned(),
+        machine: None,
     }
 }
 

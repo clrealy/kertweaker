@@ -136,7 +136,7 @@ pub fn opt(
 }
 
 /// The "leave this alone" option every tweak starts with.
-fn keep(desc: &'static str) -> Opt {
+pub(crate) fn keep(desc: &'static str) -> Opt {
     opt("keep", "Leave as-is", desc, &[])
 }
 
@@ -156,7 +156,12 @@ pub struct Tweak {
 }
 
 impl Tweak {
-    fn new(id: &'static str, group: &'static str, title: &'static str, desc: &'static str) -> Self {
+    pub(crate) fn new(
+        id: &'static str,
+        group: &'static str,
+        title: &'static str,
+        desc: &'static str,
+    ) -> Self {
         Tweak {
             id,
             group,
@@ -171,40 +176,40 @@ impl Tweak {
             opts: vec![keep("Leave whatever the base config has.")],
         }
     }
-    fn toggle(mut self) -> Self {
+    pub(crate) fn toggle(mut self) -> Self {
         self.kind = Kind::Toggle;
         self
     }
-    fn text(mut self, symbol: &'static str, placeholder: &'static str) -> Self {
+    pub(crate) fn text(mut self, symbol: &'static str, placeholder: &'static str) -> Self {
         self.kind = Kind::Text;
         self.symbol = symbol;
         self.placeholder = placeholder;
         self
     }
-    fn number(mut self, symbol: &'static str, placeholder: &'static str) -> Self {
+    pub(crate) fn number(mut self, symbol: &'static str, placeholder: &'static str) -> Self {
         self.kind = Kind::Number;
         self.symbol = symbol;
         self.placeholder = placeholder;
         self
     }
-    fn risk(mut self, risk: Risk) -> Self {
+    pub(crate) fn risk(mut self, risk: Risk) -> Self {
         self.risk = risk;
         self
     }
-    fn docs(mut self, url: &'static str) -> Self {
+    pub(crate) fn docs(mut self, url: &'static str) -> Self {
         self.docs = url;
         self
     }
-    fn tags(mut self, tags: &[&'static str]) -> Self {
+    pub(crate) fn tags(mut self, tags: &[&'static str]) -> Self {
         self.tags = tags.to_vec();
         self
     }
     /// Override the wording of the "leave as-is" option.
-    fn keep_text(mut self, desc: &'static str) -> Self {
+    pub(crate) fn keep_text(mut self, desc: &'static str) -> Self {
         self.opts[0] = keep(desc);
         self
     }
-    fn opt(mut self, o: Opt) -> Self {
+    pub(crate) fn opt(mut self, o: Opt) -> Self {
         self.opts.push(o);
         self
     }
@@ -213,7 +218,7 @@ impl Tweak {
         self.opts.iter().find(|o| o.id == id)
     }
 
-    fn to_json(&self) -> Json {
+    pub(crate) fn to_json(&self) -> Json {
         Json::obj(vec![
             ("id", Json::s(self.id)),
             ("group", Json::s(self.group)),
@@ -1002,12 +1007,20 @@ impl Resolved {
 
 impl Resolved {
     pub fn to_json(&self) -> Json {
+        self.to_json_with(crate::kconfig::format_line)
+    }
+
+    /// As [`Resolved::to_json`], rendering the fragment with `fmt`.
+    pub fn to_json_with(&self, fmt: LineFormat) -> Json {
         Json::obj(vec![
             ("symbol_count", Json::u(self.fragment.len())),
             ("risk", Json::s(self.risk.as_str())),
             ("localmodconfig", Json::b(self.localmodconfig)),
             ("needs_clang", Json::b(self.needs_clang())),
-            ("fragment_text", Json::s(fragment_text(&self.fragment))),
+            (
+                "fragment_text",
+                Json::s(fragment_text_with(&self.fragment, fmt)),
+            ),
             (
                 "fragment",
                 Json::Obj(
@@ -1105,10 +1118,47 @@ pub fn resolve_full(
     requirements: &[Requirement],
     extra: &str,
 ) -> Resolved {
+    resolve_in(
+        tweaks(),
+        selections,
+        requirements,
+        extra,
+        crate::kconfig::parse_fragment,
+        quote_kconfig_string,
+    )
+}
+
+/// Kconfig string values are quoted and escaped. Darwin's are not, which is
+/// why the resolver takes this as an argument.
+pub fn quote_kconfig_string(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
+        trimmed.to_string()
+    } else {
+        format!("\"{}\"", trimmed.replace('\\', "\\\\").replace('"', "\\\""))
+    }
+}
+
+/// The same resolution against any catalog.
+///
+/// Darwin's knobs are not `CONFIG_` symbols and its "extra options" box is not
+/// `.config` syntax, but everything that makes resolution worth having -
+/// catalog-order precedence, every override reported as a conflict, risk
+/// rolled up, notes attributed to the option that raised them - is the same on
+/// both platforms. So the machinery takes the catalog and the fragment parser
+/// as arguments, and each platform supplies its own.
+pub fn resolve_in(
+    catalog: &[Tweak],
+    selections: &BTreeMap<String, String>,
+    requirements: &[Requirement],
+    extra: &str,
+    parse_extra: fn(&str) -> Vec<(String, Value)>,
+    format_text: fn(&str) -> String,
+) -> Resolved {
     let mut out = Resolved::default();
     let mut origin: BTreeMap<String, String> = BTreeMap::new();
 
-    for t in tweaks() {
+    for t in catalog {
         let Some(chosen) = selections.get(t.id) else {
             continue;
         };
@@ -1119,14 +1169,7 @@ pub fn resolve_full(
         // Free-form kinds write straight to their symbol.
         if matches!(t.kind, Kind::Text | Kind::Number) {
             let value = match t.kind {
-                Kind::Text => {
-                    let trimmed = chosen.trim();
-                    if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
-                        trimmed.to_string()
-                    } else {
-                        format!("\"{}\"", trimmed.replace('\\', "\\\\").replace('"', "\\\""))
-                    }
-                }
+                Kind::Text => format_text(chosen),
                 _ => {
                     let trimmed = chosen.trim();
                     if trimmed.is_empty()
@@ -1216,7 +1259,7 @@ pub fn resolve_full(
         }
     }
 
-    for (symbol, value) in crate::kconfig::parse_fragment(extra) {
+    for (symbol, value) in parse_extra(extra) {
         if let Some(existing) = out.fragment.iter().find(|(s, _)| *s == symbol) {
             if existing.1 != value {
                 out.conflicts.push(Conflict {
@@ -1233,7 +1276,7 @@ pub fn resolve_full(
     }
 
     for id in selections.keys() {
-        if tweak(id).is_none() {
+        if !catalog.iter().any(|t| t.id == id) {
             out.unknown.push(id.clone());
         }
     }
@@ -1257,27 +1300,41 @@ fn show(v: &Value) -> String {
     }
 }
 
-/// Render a fragment as `.config` syntax in the order given, which keeps a
-/// user's hand-written lines the way they wrote them.
-pub fn fragment_text_ordered(fragment: &[(String, Value)]) -> String {
+/// How one fragment line is written. Kconfig and Darwin's tunables differ in
+/// the detail but not in the shape, so the renderers take the formatter.
+pub type LineFormat = fn(&str, &Value) -> String;
+
+/// Render a fragment in the order given, which keeps a user's hand-written
+/// lines the way they wrote them.
+pub fn fragment_text_ordered_with(fragment: &[(String, Value)], fmt: LineFormat) -> String {
     let mut out = String::new();
     for (sym, val) in fragment {
-        out.push_str(&crate::kconfig::format_line(sym, val));
+        out.push_str(&fmt(sym, val));
         out.push('\n');
     }
     out
 }
 
-/// Render a fragment as `.config` syntax, sorted for readability.
-pub fn fragment_text(fragment: &[(String, Value)]) -> String {
+/// Render a fragment sorted by symbol, for readability.
+pub fn fragment_text_with(fragment: &[(String, Value)], fmt: LineFormat) -> String {
     let mut sorted: Vec<&(String, Value)> = fragment.iter().collect();
     sorted.sort_by(|a, b| a.0.cmp(&b.0));
     let mut out = String::new();
     for (sym, val) in sorted {
-        out.push_str(&crate::kconfig::format_line(sym, val));
+        out.push_str(&fmt(sym, val));
         out.push('\n');
     }
     out
+}
+
+/// Render a fragment as `.config` syntax in the order given.
+pub fn fragment_text_ordered(fragment: &[(String, Value)]) -> String {
+    fragment_text_ordered_with(fragment, crate::kconfig::format_line)
+}
+
+/// Render a fragment as `.config` syntax, sorted for readability.
+pub fn fragment_text(fragment: &[(String, Value)]) -> String {
+    fragment_text_with(fragment, crate::kconfig::format_line)
 }
 
 /// Which profile best fits the machine we are running on.
@@ -1299,11 +1356,16 @@ pub fn profile_hint(
 }
 
 pub fn to_json() -> Json {
+    catalog_json(GROUPS, tweaks(), PROFILES)
+}
+
+/// Serialise any platform's catalog for the GUI.
+pub fn catalog_json(groups: &[Group], catalog: &[Tweak], profiles: &[Profile]) -> Json {
     Json::obj(vec![
         (
             "groups",
             Json::arr(
-                GROUPS
+                groups
                     .iter()
                     .map(|g| {
                         Json::obj(vec![
@@ -1317,12 +1379,12 @@ pub fn to_json() -> Json {
         ),
         (
             "tweaks",
-            Json::arr(tweaks().iter().map(Tweak::to_json).collect()),
+            Json::arr(catalog.iter().map(Tweak::to_json).collect()),
         ),
         (
             "profiles",
             Json::arr(
-                PROFILES
+                profiles
                     .iter()
                     .map(|p| {
                         Json::obj(vec![
@@ -1349,12 +1411,15 @@ pub fn to_json() -> Json {
 
 /// Selections as a map, for a named profile.
 pub fn profile_selections(id: &str) -> Option<BTreeMap<String, String>> {
-    profile(id).map(|p| {
-        p.selections
-            .iter()
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect()
-    })
+    profile(id).map(selections_of)
+}
+
+/// A profile's selections as an owned map.
+pub fn selections_of(p: &Profile) -> BTreeMap<String, String> {
+    p.selections
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
 }
 
 #[cfg(test)]

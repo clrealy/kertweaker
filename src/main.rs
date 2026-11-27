@@ -4,8 +4,9 @@
 use kertweaker::api::{self, App};
 use kertweaker::build::{self, Base, Output, Request, Source, Status};
 use kertweaker::http::{self, Reply};
+use kertweaker::platform::Platform;
 use kertweaker::recipe::{self, Recipe};
-use kertweaker::{catalog, kconfig, software, sources, system};
+use kertweaker::{catalog, darwin, kconfig, software, sources, system};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
@@ -21,12 +22,12 @@ extern "C" {
 const DEFAULT_PORT: u16 = 7878;
 
 const HELP: &str = "\
-kertweaker - tweak a Linux kernel from a GUI and build it for this machine
+kertweaker - tweak a Linux or Darwin kernel, and build it for this machine
 
 USAGE:
     kertweaker [gui] [FILE.kernel] [--port N] [--no-open] [--workdir DIR]
-    kertweaker doctor
-    kertweaker profiles | tweaks [--group ID] | apps
+    kertweaker doctor [--platform NAME]
+    kertweaker profiles | tweaks [--group ID] | apps [--platform NAME]
     kertweaker fragment [SELECTION]
     kertweaker build (--file FILE.kernel | --tree PATH | --kernel VERSION) [options]
     kertweaker export -o FILE.kernel [SELECTION] [--kernel VERSION] [--name NAME]
@@ -38,11 +39,17 @@ COMMANDS:
     doctor      Check this machine for the tools a kernel build needs
     profiles    List the built-in profiles
     tweaks      List every tweak and its options
-    apps        List software kertweaker can prepare a kernel for
-    fragment    Print the config fragment a selection produces
+    apps        List software kertweaker can prepare a kernel for (Linux)
+    fragment    Print the config fragment or tunables a selection produces
     build       Configure and build without the GUI
     export      Write a selection to a .kernel file
     show        Describe a .kernel file without building anything
+
+PLATFORM:
+    --platform NAME       linux (default) or darwin. Darwin tweaks are sysctls,
+                          boot-args and XNU build options rather than Kconfig
+                          symbols, and have their own catalog and profiles.
+                          A kernel can only be built on its own platform.
 
 SELECTION (fragment, build, export):
     --file FILE.kernel    Start from a .kernel file
@@ -52,23 +59,28 @@ SELECTION (fragment, build, export):
     --package NAME        Add a package to install alongside the kernel; repeatable
 
 BUILD OPTIONS:
-    --tree PATH           Build a kernel source tree already on disk
-    --kernel VERSION      Download this version from kernel.org (e.g. 6.12.1)
+    --tree PATH           Build a source tree already on disk
+    --kernel VERSION      Linux: download this version from kernel.org (6.12.1)
+                          Darwin: this XNU tag (xnu-10063.101.15)
     --base WHAT           running (default) | defconfig | tree | /path/to/config
-    --output FORMAT       image (default) | deb | rpm
+    --output FORMAT       image (default) | deb | rpm      (Linux only)
+    --machine SOC         Darwin: the SoC to build XNU for. `none` on Intel;
+                          arm64 needs a real one, such as t8103
     -j, --jobs N          Parallel jobs (default: sized to this machine)
-    --config-only         Write and verify the .config, build nothing
-    --clang               Build with LLVM=1
+    --config-only         Work out and verify the config, build nothing
+    --clang               Build with LLVM=1                (Linux only)
     --clean               Run 'make clean' first
-    --install             Install the result (image output, needs root)
+    --install             Linux: install the built image (needs root).
+                          Darwin: run the sysctl and nvram commands (needs
+                          root). A Darwin kernel is never installed for you.
     --yes                 Accept risky options without being asked
     --skip-tool-check     Build even if a required tool looks missing
 
 EXPORT OPTIONS:
     -o, --out FILE        Where to write the .kernel file
     --name NAME           Name stored in the file
-    --embed-config        Store the full starting config in the file, so it
-                          rebuilds the same kernel on any machine
+    --embed-config        Store the full starting point in the file, so it
+                          reproduces the same result on any machine
 
 GENERAL:
     --workdir DIR         Where sources, configs and logs live
@@ -80,6 +92,10 @@ GENERAL:
 #[derive(Default)]
 struct Args {
     command: String,
+    /// Which kernel the command is about. Absent means Linux.
+    platform: Option<String>,
+    /// Darwin: the SoC to build XNU for.
+    machine: Option<String>,
     /// A second positional argument: the file for `show`, or for the GUI.
     path: Option<PathBuf>,
     port: Option<u16>,
@@ -111,6 +127,28 @@ impl Args {
     fn workdir(&self) -> PathBuf {
         self.workdir.clone().unwrap_or_else(system::default_workdir)
     }
+
+    /// The platform this invocation is about.
+    ///
+    /// `--platform` wins; otherwise a `.kernel` file's own platform does,
+    /// because a Darwin recipe is not a Linux one and reading it as Linux
+    /// would turn every tweak in it into a warning. With neither, Linux.
+    fn platform(&self) -> Result<Platform, String> {
+        if let Some(p) = &self.platform {
+            return Platform::parse(p)
+                .ok_or_else(|| format!("unknown platform {p:?}: use linux or darwin"));
+        }
+        if let Some(path) = self.file.as_ref().or(self.path.as_ref()) {
+            if is_kernel_file(&path.to_string_lossy()) {
+                if let Ok(text) = std::fs::read_to_string(path) {
+                    if let Ok((r, _)) = recipe::parse(&text) {
+                        return Ok(r.platform);
+                    }
+                }
+            }
+        }
+        Ok(Platform::Linux)
+    }
 }
 
 fn is_kernel_file(s: &str) -> bool {
@@ -139,6 +177,11 @@ fn parse_args() -> Result<Args, String> {
             "--no-open" => args.no_open = true,
             "--workdir" => args.workdir = Some(PathBuf::from(value("--workdir")?)),
             "--group" => args.group = Some(value("--group")?),
+            "--platform" => args.platform = Some(value("--platform")?),
+            "--machine" => args.machine = Some(value("--machine")?),
+            // Shorthands, because `--platform darwin` on every command gets old.
+            "--darwin" | "--macos" => args.platform = Some("darwin".into()),
+            "--linux" => args.platform = Some("linux".into()),
             "--file" => args.file = Some(PathBuf::from(value("--file")?)),
             "--profile" => args.profile = Some(value("--profile")?),
             "--set" => {
@@ -215,18 +258,9 @@ fn main() -> ExitCode {
         }
         "gui" => cmd_gui(&args),
         "doctor" => cmd_doctor(&args),
-        "profiles" => {
-            cmd_profiles();
-            Ok(())
-        }
-        "tweaks" => {
-            cmd_tweaks(&args);
-            Ok(())
-        }
-        "apps" => {
-            cmd_apps();
-            Ok(())
-        }
+        "profiles" => cmd_profiles(&args),
+        "tweaks" => cmd_tweaks(&args),
+        "apps" => cmd_apps(&args),
         "fragment" => cmd_fragment(&args),
         "build" => cmd_build(&args),
         "export" => cmd_export(&args),
@@ -328,6 +362,119 @@ fn open_browser(url: &str) -> bool {
 // --------------------------------------------------------------------- doctor
 
 fn cmd_doctor(args: &Args) -> Result<(), String> {
+    match args.platform()? {
+        Platform::Linux => cmd_doctor_linux(args),
+        Platform::Darwin => cmd_doctor_darwin(args),
+    }
+}
+
+/// `doctor` for Darwin. Reads the same things the GUI's machine panel does,
+/// which on a Mac means `sysctl` and friends rather than `/proc`.
+fn cmd_doctor_darwin(args: &Args) -> Result<(), String> {
+    let workdir = args.workdir();
+    let on_mac = Platform::Darwin.is_host();
+    let os = darwin::system::os();
+    let kernel = darwin::system::running_kernel();
+    let cpu = darwin::system::cpu();
+
+    println!("Machine");
+    if !on_mac {
+        println!(
+            "  NOTE        this is {}, not a Mac. Nothing below was read from a running",
+            kertweaker::platform::host().label()
+        );
+        println!("              Darwin kernel, and XNU cannot be built here.");
+    }
+    println!("  os          {}", os.pretty());
+    println!("  kernel      {}", kernel.release);
+    println!(
+        "  built from  {}",
+        kernel.xnu_tag.as_deref().unwrap_or("unknown")
+    );
+    println!(
+        "  target      {}",
+        kernel.target.as_deref().unwrap_or("unknown")
+    );
+    println!(
+        "  machine cfg {}",
+        darwin::system::machine_config()
+            .unwrap_or_else(|| "unknown - set it with --machine for an arm64 build".into())
+    );
+    println!("  cpu         {} ({} threads)", cpu.model, cpu.threads);
+    println!("  arch        {}", cpu.arch.as_str());
+    println!("  memory      {} GiB", darwin::system::memory_gib());
+    println!(
+        "  free disk   {} GiB at {}",
+        system::free_disk_gib(workdir.parent().unwrap_or(&workdir)),
+        workdir.display()
+    );
+    println!(
+        "  SIP         {}",
+        match darwin::system::sip_enabled() {
+            Some(true) => "ON - boot-args and installing a kernel are refused",
+            Some(false) => "off - boot-args can be set, and nothing is protecting system files",
+            None => "unknown",
+        }
+    );
+    println!("  jobs        {} suggested", system::suggested_jobs());
+    println!();
+
+    println!("What can be changed");
+    match darwin::system::sysctl_blocker() {
+        None => println!("  sysctl      yes, immediately"),
+        Some(why) => println!("  sysctl      {why}"),
+    }
+    match darwin::system::boot_args_blocker() {
+        None => println!("  boot-args   yes, taking effect at the next boot"),
+        Some(why) => println!("  boot-args   {why}"),
+    }
+    println!("  XNU options only in a source tree you compile");
+    println!();
+
+    println!("Build tools");
+    let report = system::tool_report_for(Platform::Darwin);
+    print_tool_report(&report);
+    let pkgs = system::missing_packages_in(system::package_family_for(Platform::Darwin), &report);
+    println!();
+    if pkgs.missing_required.is_empty() {
+        println!("Ready to build.");
+        return Ok(());
+    }
+    println!("Most of what is missing comes with Xcode rather than a package manager:");
+    println!("  xcode-select --install        # the command line tools");
+    println!("  # and install Xcode itself for xcodebuild");
+    if let Some(cmd) = pkgs.install_command {
+        println!("For the rest:\n  {cmd}");
+    }
+    Err(format!(
+        "missing required tools: {}",
+        pkgs.missing_required.join(", ")
+    ))
+}
+
+fn print_tool_report(report: &[system::ToolStatus]) {
+    for t in report {
+        let mark = if t.found {
+            "ok     "
+        } else if t.spec.required {
+            "MISSING"
+        } else {
+            "absent "
+        };
+        println!(
+            "  {mark} {:<17} {}{}",
+            t.spec.tool,
+            t.spec.why,
+            match (t.spec.required, t.spec.output) {
+                (true, _) => String::new(),
+                (false, Some(out)) => format!(" (only for .{out} output)"),
+                (false, None) => " (optional)".to_string(),
+            }
+        );
+    }
+}
+
+fn cmd_doctor_linux(args: &Args) -> Result<(), String> {
     let workdir = args.workdir();
     let cpu = system::cpu();
     let os = system::os_release();
@@ -363,27 +510,9 @@ fn cmd_doctor(args: &Args) -> Result<(), String> {
     println!("  jobs        {} suggested", system::suggested_jobs());
     println!();
     println!("Build tools");
-    let report = system::tool_report();
-    for t in &report {
-        let mark = if t.found {
-            "ok     "
-        } else if t.spec.required {
-            "MISSING"
-        } else {
-            "absent "
-        };
-        println!(
-            "  {mark} {:<17} {}{}",
-            t.spec.tool,
-            t.spec.why,
-            match (t.spec.required, t.spec.output) {
-                (true, _) => String::new(),
-                (false, Some(out)) => format!(" (only for .{out} output)"),
-                (false, None) => " (optional)".to_string(),
-            }
-        );
-    }
-    let pkgs = system::missing_packages(&report);
+    let report = system::tool_report_for(Platform::Linux);
+    print_tool_report(&report);
+    let pkgs = system::missing_packages_in(system::package_family_for(Platform::Linux), &report);
     println!();
     let native = system::output_tools(pkgs.family, &report);
     if let (false, Some(cmd)) = (native.missing.is_empty(), native.install_command) {
@@ -405,8 +534,12 @@ fn cmd_doctor(args: &Args) -> Result<(), String> {
 
 // -------------------------------------------------------------------- listing
 
-fn cmd_profiles() {
-    for p in catalog::PROFILES {
+fn cmd_profiles(args: &Args) -> Result<(), String> {
+    let profiles = match args.platform()? {
+        Platform::Linux => catalog::PROFILES,
+        Platform::Darwin => darwin::catalog::PROFILES,
+    };
+    for p in profiles {
         println!("{:<12} {}", p.id, p.title);
         println!("             {}", p.desc);
         println!(
@@ -416,15 +549,33 @@ fn cmd_profiles() {
         );
         println!();
     }
+    Ok(())
 }
 
-fn cmd_tweaks(args: &Args) {
-    for g in catalog::GROUPS {
+fn cmd_tweaks(args: &Args) -> Result<(), String> {
+    let platform = args.platform()?;
+    let (groups, tweaks) = match platform {
+        Platform::Linux => (catalog::GROUPS, catalog::tweaks()),
+        Platform::Darwin => (darwin::catalog::GROUPS, darwin::catalog::tweaks()),
+    };
+    if platform == Platform::Darwin {
+        println!("Darwin tweaks, by what they change and when it takes effect:");
+        for scope in darwin::tunables::SCOPES {
+            println!(
+                "  {:<8} {:<18} takes effect {}",
+                scope.prefix(),
+                scope.label(),
+                scope.when()
+            );
+        }
+        println!();
+    }
+    for g in groups {
         if args.group.as_deref().is_some_and(|want| want != g.id) {
             continue;
         }
         println!("== {} ({}) ==", g.title, g.id);
-        for t in catalog::tweaks().iter().filter(|t| t.group == g.id) {
+        for t in tweaks.iter().filter(|t| t.group == g.id) {
             println!("  {}  - {}", t.id, t.title);
             match t.kind {
                 catalog::Kind::Text | catalog::Kind::Number => {
@@ -444,9 +595,26 @@ fn cmd_tweaks(args: &Args) {
         }
         println!();
     }
+    Ok(())
 }
 
-fn cmd_apps() {
+fn cmd_apps(args: &Args) -> Result<(), String> {
+    if args.platform()? == Platform::Darwin {
+        println!("Software rides along with a Linux kernel only.");
+        println!();
+        println!("On Linux, picking an app turns on the kernel features it depends on - Steam");
+        println!("needs 32-bit support, Docker needs its cgroup options. There is no Darwin");
+        println!("equivalent: XNU has no options an application needs turned on, and macOS");
+        println!("applications do not depend on kernel configuration the way those do.");
+        println!();
+        println!("Use your own package manager for software on a Mac.");
+        return Ok(());
+    }
+    cmd_apps_linux();
+    Ok(())
+}
+
+fn cmd_apps_linux() {
     let family = system::package_family();
     println!("Software kertweaker can prepare a kernel for. Apps cannot be compiled into a");
     println!("kernel; --app turns on the kernel features an app needs and adds it to the");
@@ -480,26 +648,46 @@ fn cmd_apps() {
 
 /// Everything a selection adds up to: a .kernel file, then a profile, then flags.
 fn selection(args: &Args) -> Result<Recipe, String> {
+    let platform = args.platform()?;
     let mut r = match &args.file {
-        Some(path) => load_recipe(path)?.0,
-        None => Recipe::default(),
+        Some(path) => {
+            let r = load_recipe(path)?.0;
+            if args.platform.is_some() && r.platform != platform {
+                return Err(format!(
+                    "{} is a {} recipe, but --platform says {}",
+                    path.display(),
+                    r.platform.as_str(),
+                    platform.as_str()
+                ));
+            }
+            r
+        }
+        None => Recipe::for_platform(platform),
     };
 
     if let Some(id) = &args.profile {
-        let profile = catalog::profile_selections(id).ok_or_else(|| {
+        let profiles = match platform {
+            Platform::Linux => catalog::PROFILES,
+            Platform::Darwin => darwin::catalog::PROFILES,
+        };
+        let profile = profiles.iter().find(|p| p.id == id).ok_or_else(|| {
             format!(
-                "no profile {id:?}; available: {}",
-                catalog::PROFILES
-                    .iter()
-                    .map(|p| p.id)
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                "no {} profile {id:?}; available: {}",
+                platform.as_str(),
+                profiles.iter().map(|p| p.id).collect::<Vec<_>>().join(", ")
             )
         })?;
-        r.selections.extend(profile);
+        r.selections.extend(catalog::selections_of(profile));
     }
     for (k, v) in &args.sets {
         r.selections.insert(k.clone(), v.clone());
+    }
+    if !args.apps.is_empty() && platform == Platform::Darwin {
+        return Err(
+            "--app is for Linux: there are no XNU options an application needs turned on. \
+             See 'kertweaker apps --platform darwin'."
+                .into(),
+        );
     }
     for id in &args.apps {
         if software::app(id).is_none() {
@@ -521,26 +709,61 @@ fn selection(args: &Args) -> Result<Recipe, String> {
         }
     }
 
-    let resolved = software::resolve(&r.selections, &r.software, &r.extra);
+    let resolved = resolve_recipe(&r);
     if !resolved.unknown.is_empty() {
         return Err(format!(
-            "unknown tweak or option: {} (see 'kertweaker tweaks')",
-            resolved.unknown.join(", ")
+            "unknown {} tweak or option: {} (see 'kertweaker tweaks{}')",
+            platform.as_str(),
+            resolved.unknown.join(", "),
+            match platform {
+                Platform::Linux => "",
+                Platform::Darwin => " --platform darwin",
+            }
         ));
     }
     if let Some(v) = &args.kernel {
-        if !sources::valid_version(v) {
-            return Err(format!("{v:?} is not a valid kernel version"));
+        match platform {
+            Platform::Linux => {
+                if !sources::valid_version(v) {
+                    return Err(format!("{v:?} is not a valid kernel version"));
+                }
+                r.kernel_version = Some(v.clone());
+            }
+            Platform::Darwin => {
+                r.kernel_version = Some(darwin::xnu::normalise_tag(v).ok_or_else(|| {
+                    format!("{v:?} is not an XNU tag - they look like xnu-10063.101.15")
+                })?);
+            }
         }
-        r.kernel_version = Some(v.clone());
     }
     if let Some(o) = &args.output {
-        match o.as_str() {
-            "image" | "deb" | "rpm" => r.output = Some(o.clone()),
-            other => return Err(format!("unknown output format {other:?}")),
+        match (o.as_str(), platform) {
+            ("image", _) => r.output = Some("image".into()),
+            (f @ ("deb" | "rpm" | "tar"), Platform::Linux) => r.output = Some(f.to_string()),
+            (f, Platform::Darwin) => {
+                return Err(format!(
+                    "--output {f} is for Linux: XNU builds a kernel image and there is no \
+                     package format to put it in"
+                ))
+            }
+            (other, _) => return Err(format!("unknown output format {other:?}")),
         }
     }
+    if let Some(m) = &args.machine {
+        if platform != Platform::Darwin {
+            return Err("--machine only means something for an XNU build".into());
+        }
+        if !darwin::xnu::valid_machine(m) {
+            return Err(format!(
+                "{m:?} is not a machine config - expected a word such as `none` or `t8103`"
+            ));
+        }
+        r.machine = Some(m.to_ascii_lowercase());
+    }
     if args.clang {
+        if platform == Platform::Darwin {
+            return Err("--clang is for Linux: an XNU build always uses clang".into());
+        }
         r.llvm = true;
     }
     if let Some(n) = &args.name {
@@ -550,13 +773,29 @@ fn selection(args: &Args) -> Result<Recipe, String> {
     Ok(r)
 }
 
+/// Resolve a recipe with its own platform's catalog and parser.
+fn resolve_recipe(r: &Recipe) -> catalog::Resolved {
+    match r.platform {
+        Platform::Linux => software::resolve(&r.selections, &r.software, &r.extra),
+        Platform::Darwin => darwin::resolve(&r.selections, &r.extra),
+    }
+}
+
+/// Render a recipe's fragment the way its platform writes one.
+fn recipe_fragment_text(r: &Recipe, fragment: &[(String, kconfig::Value)]) -> String {
+    match r.platform {
+        Platform::Linux => catalog::fragment_text(fragment),
+        Platform::Darwin => darwin::tunables::fragment_text(fragment),
+    }
+}
+
 fn cmd_fragment(args: &Args) -> Result<(), String> {
     let r = selection(args)?;
-    let resolved = software::resolve(&r.selections, &r.software, &r.extra);
+    let resolved = resolve_recipe(&r);
     for n in &resolved.notes {
         eprintln!("# {}: {}", n.level, n.text);
     }
-    print!("{}", catalog::fragment_text(&resolved.fragment));
+    print!("{}", recipe_fragment_text(&r, &resolved.fragment));
     Ok(())
 }
 
@@ -572,12 +811,52 @@ fn cmd_show(args: &Args) -> Result<(), String> {
     for line in r.summary() {
         println!("{line}");
     }
-    let resolved = software::resolve(&r.selections, &r.software, &r.extra);
+    let resolved = resolve_recipe(&r);
     println!(
         "  config     {} options set, risk: {}",
         resolved.fragment.len(),
         resolved.risk.as_str()
     );
+    if r.platform == Platform::Darwin {
+        // What a Darwin recipe asks for is spread over three mechanisms, and
+        // which ones it touches is the first thing worth knowing about it.
+        for scope in darwin::tunables::scopes_touched(&resolved.fragment) {
+            let count = resolved
+                .fragment
+                .iter()
+                .filter(|(k, _)| darwin::tunables::scope_of(k) == Some(scope))
+                .count();
+            println!(
+                "             {count} {} change(s), taking effect {}",
+                scope.label(),
+                scope.when()
+            );
+        }
+        println!();
+        if Platform::Darwin.is_host() {
+            let current = darwin::tunables::Settings::from_host();
+            let steps = darwin::tunables::steps(&current, &resolved.fragment);
+            if steps.is_empty() {
+                println!("Nothing in it can be applied without building XNU.");
+            } else {
+                println!("To apply its runtime part on this machine:");
+                for step in &steps {
+                    println!("  {}", step.shell());
+                }
+            }
+        } else {
+            println!(
+                "This is {}, so what this recipe would change here cannot be read.",
+                kertweaker::platform::host().label()
+            );
+        }
+        println!();
+        println!(
+            "Build or apply it with: kertweaker build --file {}",
+            path.display()
+        );
+        return Ok(());
+    }
     let family = system::package_family();
     let plan = software::plan(&r.software, &r.packages, family, &|p| {
         software::available(family, p)
@@ -618,20 +897,10 @@ fn cmd_export(args: &Args) -> Result<(), String> {
         Some("running") => r.base = recipe::Base::Running,
         Some("defconfig") => r.base = recipe::Base::Defconfig,
         Some("tree") => return Err("--base tree cannot be exported; pass the config's path".into()),
-        Some(path) => {
-            let cfg = kconfig::Config::load(std::path::Path::new(path))
-                .map_err(|e| format!("reading {path}: {e}"))?;
-            if cfg.is_empty() {
-                return Err(format!("{path} has no CONFIG_ options in it"));
-            }
-            r.base = recipe::Base::Embedded(cfg.render());
-        }
+        Some(path) => r.base = recipe::Base::Embedded(read_base_file(path, r.platform)?),
     }
     if args.embed_config && r.base == recipe::Base::Running {
-        let path = system::running_config_path()
-            .ok_or("this machine does not expose its running kernel's config to embed")?;
-        let cfg = kconfig::Config::load(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        r.base = recipe::Base::Embedded(cfg.render());
+        r.base = recipe::Base::Embedded(embed_running(r.platform)?);
     }
     if args.name.is_none() {
         // Name the recipe after its file unless told otherwise.
@@ -650,20 +919,93 @@ fn cmd_export(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
+/// Read a file to embed as a recipe's starting point.
+fn read_base_file(path: &str, platform: Platform) -> Result<String, String> {
+    match platform {
+        Platform::Linux => {
+            let cfg = kconfig::Config::load(std::path::Path::new(path))
+                .map_err(|e| format!("reading {path}: {e}"))?;
+            if cfg.is_empty() {
+                return Err(format!("{path} has no CONFIG_ options in it"));
+            }
+            Ok(cfg.render())
+        }
+        Platform::Darwin => {
+            let text = std::fs::read_to_string(path).map_err(|e| format!("reading {path}: {e}"))?;
+            let fragment = darwin::tunables::parse_fragment(&text);
+            if fragment.is_empty() {
+                return Err(format!("{path} has no tunables in it"));
+            }
+            Ok(darwin::tunables::fragment_text(&fragment))
+        }
+    }
+}
+
+/// Snapshot what this machine has, to embed in a recipe.
+fn embed_running(platform: Platform) -> Result<String, String> {
+    match platform {
+        Platform::Linux => {
+            let path = system::running_config_path()
+                .ok_or("this machine does not expose its running kernel's config to embed")?;
+            let cfg =
+                kconfig::Config::load(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            Ok(cfg.render())
+        }
+        Platform::Darwin => {
+            if !Platform::Darwin.is_host() {
+                return Err(format!(
+                    "this is {}, so there are no Darwin tunables here to embed",
+                    kertweaker::platform::host().label()
+                ));
+            }
+            let settings = darwin::tunables::Settings::from_host();
+            if settings.is_empty() {
+                return Err("could not read this machine's tunables".into());
+            }
+            // Only the runtime scopes: an XNU option belongs to a tree, not to
+            // a machine, so embedding one here would be recording a guess.
+            let snapshot: Vec<(String, darwin::tunables::Value)> = settings
+                .in_scope(darwin::tunables::Scope::Sysctl)
+                .into_iter()
+                .chain(settings.in_scope(darwin::tunables::Scope::BootArg))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            Ok(darwin::tunables::fragment_text(&snapshot))
+        }
+    }
+}
+
 // ---------------------------------------------------------------------- build
 
 fn cmd_build(args: &Args) -> Result<(), String> {
     let r = selection(args)?;
+    if let Some(why) = kertweaker::platform::build_blocker(r.platform) {
+        return Err(why);
+    }
 
+    // A Darwin recipe of nothing but sysctls and boot-args needs no source at
+    // all, which is the common case and should not require a flag.
+    let resolved = resolve_recipe(&r);
+    let needs_source = match r.platform {
+        Platform::Linux => true,
+        Platform::Darwin => resolved
+            .fragment
+            .iter()
+            .any(|(k, _)| darwin::tunables::scope_of(k) == Some(darwin::tunables::Scope::Master)),
+    };
     let source = match (&args.tree, &r.kernel_version) {
         (Some(p), _) => Source::Local(p.clone()),
         (None, Some(v)) => Source::Download(v.clone()),
+        (None, None) if !needs_source => Source::None,
         (None, None) => {
-            return Err(if args.file.is_some() {
-                "this .kernel file does not pin a kernel version; pass --tree PATH or --kernel VERSION"
-                    .into()
-            } else {
-                "pass --file FILE.kernel, --tree PATH or --kernel VERSION".into()
+            return Err(match (args.file.is_some(), r.platform) {
+                (_, Platform::Darwin) => "this selection includes XNU build options, so it \
+                     needs --tree PATH or --kernel xnu-VERSION"
+                    .into(),
+                (true, _) => "this .kernel file does not pin a kernel version; pass --tree \
+                     PATH or --kernel VERSION"
+                    .into(),
+                (false, _) => "pass --file FILE.kernel, --tree PATH or --kernel VERSION".into(),
             })
         }
     };
@@ -680,9 +1022,11 @@ fn cmd_build(args: &Args) -> Result<(), String> {
         },
     };
 
-    let resolved = software::resolve(&r.selections, &r.software, &r.extra);
     for n in &resolved.notes {
         eprintln!("{}: {}", n.level, n.text);
+    }
+    if resolved.fragment.is_empty() {
+        return Err("nothing is selected, so there is nothing to do".into());
     }
     if resolved.risk == catalog::Risk::Risky && !args.yes {
         return Err(
@@ -692,6 +1036,7 @@ fn cmd_build(args: &Args) -> Result<(), String> {
 
     let workdir = args.workdir();
     let req = Request {
+        platform: r.platform,
         source,
         base,
         selections: r.selections.clone(),
@@ -710,6 +1055,7 @@ fn cmd_build(args: &Args) -> Result<(), String> {
         skip_tool_check: args.skip_tool_check,
         workdir,
         make: Request::make_cmd(),
+        machine: r.machine.clone(),
     };
 
     let job = build::new_job(format!("cli-{}", std::process::id()), req);

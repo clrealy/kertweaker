@@ -7,6 +7,7 @@
 use crate::catalog;
 use crate::json::Json;
 use crate::kconfig::{self, Config};
+use crate::platform::Platform;
 use crate::sources;
 use std::collections::BTreeMap;
 use std::fs;
@@ -35,8 +36,12 @@ pub fn now_secs() -> f64 {
 pub enum Source {
     /// A kernel tree already on disk.
     Local(PathBuf),
-    /// Download and extract this kernel.org version.
+    /// Download and extract this version: a kernel.org release on Linux, an
+    /// XNU tag on Darwin.
     Download(String),
+    /// No source at all. Only meaningful on Darwin, where a recipe of nothing
+    /// but `sysctl` and `boot-args` changes needs no tree and no compiler.
+    None,
 }
 
 #[derive(Debug, Clone)]
@@ -94,6 +99,9 @@ impl Output {
 
 #[derive(Debug, Clone)]
 pub struct Request {
+    /// Which kernel this builds. Decides the catalog, the config language and
+    /// which engine runs.
+    pub platform: Platform,
     pub source: Source,
     pub base: Base,
     pub selections: BTreeMap<String, String>,
@@ -116,6 +124,32 @@ pub struct Request {
     pub workdir: PathBuf,
     /// The `make` to invoke. Overridable so tests can drive a stub kbuild.
     pub make: String,
+    /// Darwin only: the SoC to build XNU for (`none` on Intel).
+    pub machine: Option<String>,
+}
+
+impl Default for Request {
+    fn default() -> Request {
+        Request {
+            platform: Platform::Linux,
+            source: Source::None,
+            base: Base::Running,
+            selections: BTreeMap::new(),
+            extra: String::new(),
+            software: Vec::new(),
+            packages: Vec::new(),
+            jobs: 1,
+            output: Output::Image,
+            llvm: false,
+            clean: false,
+            install: false,
+            config_only: false,
+            skip_tool_check: false,
+            workdir: PathBuf::new(),
+            make: Request::make_cmd(),
+            machine: None,
+        }
+    }
 }
 
 impl Request {
@@ -158,7 +192,7 @@ pub struct Stage {
 }
 
 impl Stage {
-    fn new(id: &'static str, title: &'static str) -> Stage {
+    pub(crate) fn new(id: &'static str, title: &'static str) -> Stage {
         Stage {
             id,
             title,
@@ -223,6 +257,13 @@ pub struct JobState {
     pub unapplied: Vec<kconfig::Unapplied>,
     /// Requested as modules, built in instead.
     pub builtin_instead: Vec<String>,
+    /// Requests that were written but cannot be read back yet, because they
+    /// only take effect at the next boot or in a kernel you compile. Darwin
+    /// only; on Linux everything is verifiable before the build starts.
+    pub deferred: Vec<String>,
+    /// Darwin only: the commands that would apply the runtime part of this
+    /// recipe. Shown, not run, unless the job was asked to apply them.
+    pub steps: Vec<crate::darwin::tunables::Step>,
     /// Plain-language observations about the resolved config.
     pub advice: Vec<String>,
     /// How to install the software that goes with this kernel.
@@ -263,7 +304,7 @@ pub struct Job {
 }
 
 impl Job {
-    fn log(&self, line: &str) {
+    pub(crate) fn log(&self, line: &str) {
         if let Ok(mut st) = self.state.lock() {
             st.push_log(line);
         }
@@ -271,7 +312,7 @@ impl Job {
         self.revision.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn begin(&self, id: &str) {
+    pub(crate) fn begin(&self, id: &str) {
         if let Ok(mut st) = self.state.lock() {
             let mut title = None;
             if let Some(s) = st.stage_mut(id) {
@@ -286,7 +327,7 @@ impl Job {
         self.revision.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn finish(&self, id: &str, state: StageState, detail: impl Into<String>) {
+    pub(crate) fn finish(&self, id: &str, state: StageState, detail: impl Into<String>) {
         if let Ok(mut st) = self.state.lock() {
             if let Some(s) = st.stage_mut(id) {
                 s.state = state;
@@ -333,8 +374,19 @@ impl Job {
 
     pub fn to_json(&self, log_from: Option<usize>) -> Json {
         let st = self.state.lock().expect("job state poisoned");
+        // The two platforms write a requested line differently, so the
+        // "wanted / actual" columns have to be rendered with the right one.
+        let format_line: crate::catalog::LineFormat = match self.request.platform {
+            Platform::Linux => kconfig::format_line,
+            Platform::Darwin => crate::darwin::tunables::format_line,
+        };
+        let unavailable: &str = match self.request.platform {
+            Platform::Linux => "unavailable: not in this kernel version, or a dependency is off",
+            Platform::Darwin => "unavailable: this kernel or tree does not have it",
+        };
         let mut pairs = vec![
             ("id", Json::s(self.id.clone())),
+            ("platform", Json::s(self.request.platform.as_str())),
             ("status", Json::s(st.status.as_str())),
             ("phase", Json::s(st.phase.clone())),
             ("started", Json::n(st.started)),
@@ -368,7 +420,10 @@ impl Job {
                 ),
             ),
             ("log_path", Json::s(self.log_path.to_string_lossy())),
-            ("stages", Json::arr(st.stages.iter().map(Stage::to_json).collect())),
+            (
+                "stages",
+                Json::arr(st.stages.iter().map(Stage::to_json).collect()),
+            ),
             (
                 "artifacts",
                 Json::arr(
@@ -392,14 +447,13 @@ impl Job {
                         .map(|u| {
                             Json::obj(vec![
                                 ("symbol", Json::s(u.symbol.clone())),
-                                ("wanted", Json::s(kconfig::format_line(&u.symbol, &u.wanted))),
+                                ("wanted", Json::s(format_line(&u.symbol, &u.wanted))),
                                 (
                                     "actual",
                                     Json::s(if u.present {
-                                        kconfig::format_line(&u.symbol, &u.actual)
+                                        format_line(&u.symbol, &u.actual)
                                     } else {
-                                        "unavailable: not in this kernel version, or a dependency is off"
-                                            .to_string()
+                                        unavailable.to_string()
                                     }),
                                 ),
                             ])
@@ -408,6 +462,16 @@ impl Job {
                 ),
             ),
             ("builtin_instead", Json::strs(st.builtin_instead.clone())),
+            ("deferred", Json::strs(st.deferred.clone())),
+            (
+                "steps",
+                Json::arr(
+                    st.steps
+                        .iter()
+                        .map(crate::darwin::tunables::Step::to_json)
+                        .collect(),
+                ),
+            ),
             ("advice", Json::strs(st.advice.clone())),
             ("software", st.software.to_json()),
             ("log_dropped", Json::u(st.dropped)),
@@ -443,6 +507,9 @@ fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
 }
 
 fn plan(req: &Request) -> Vec<Stage> {
+    if req.platform == Platform::Darwin {
+        return crate::darwin::build::plan(req);
+    }
     let mut stages = vec![
         Stage::new("source", "Kernel source"),
         Stage::new("deps", "Build tools"),
@@ -480,6 +547,8 @@ pub fn new_job(id: String, req: Request) -> Arc<Job> {
             next_steps: Vec::new(),
             unapplied: Vec::new(),
             builtin_instead: Vec::new(),
+            deferred: Vec::new(),
+            steps: Vec::new(),
             advice: Vec::new(),
             software: crate::software::Plan::default(),
             diff_count: 0,
@@ -556,6 +625,15 @@ pub fn run(job: Arc<Job>) {
 }
 
 fn run_inner(job: &Arc<Job>) -> Result<(), String> {
+    if job.request.platform == Platform::Darwin {
+        return crate::darwin::build::run(job);
+    }
+    run_linux(job)
+}
+
+/// The kbuild pipeline: fetch a tree, lay down a base config, merge the
+/// fragment, let `olddefconfig` resolve it, verify, compile.
+fn run_linux(job: &Arc<Job>) -> Result<(), String> {
     let req = job.request.clone();
     fs::create_dir_all(&req.workdir).map_err(|e| format!("cannot create workdir: {e}"))?;
 
@@ -568,6 +646,10 @@ fn run_inner(job: &Arc<Job>) -> Result<(), String> {
                 return Err(format!("{} is not a Linux kernel source tree", p.display()));
             }
             p.clone()
+        }
+        Source::None => {
+            job.finish("source", StageState::Failed, "no source");
+            return Err("a Linux kernel build needs a source tree or a version to download".into());
         }
         Source::Download(version) => {
             if !sources::valid_version(version) {
@@ -979,7 +1061,7 @@ fn advise(config: &Config, v: &kconfig::Verification) -> Vec<String> {
     out
 }
 
-fn bail_if_cancelled(job: &Arc<Job>) -> Result<(), String> {
+pub(crate) fn bail_if_cancelled(job: &Arc<Job>) -> Result<(), String> {
     if job.cancelled() {
         Err("cancelled".into())
     } else {
@@ -1072,13 +1154,37 @@ fn run_make(
     if llvm {
         argv.push("LLVM=1".to_string());
     }
-    job.log(&format!("$ {} {}", req.make, argv.join(" ")));
+    let make = req.make.clone();
+    job.log(&format!("$ {} {}", make, argv.join(" ")));
+    run_streamed(
+        job,
+        &make,
+        &argv,
+        tree,
+        &format!("make {}", args.join(" ")),
+        feed_newlines,
+    )
+}
 
+/// Run a command under the watchdog, streaming every line into the job log.
+///
+/// Shared by both engines, because the hard parts are the same whatever is
+/// being compiled: a build that outlives kertweaker is a build nobody can
+/// stop, so the whole process group is torn down together, and a slow reader
+/// must never be able to stall the compiler.
+pub(crate) fn run_streamed(
+    job: &Arc<Job>,
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    label: &str,
+    feed_newlines: bool,
+) -> Result<(), String> {
     let Guarded {
         mut child,
         lifeline,
-    } = spawn_guarded(&req.make, &argv, tree, feed_newlines)
-        .map_err(|e| format!("cannot run {}: {e}", req.make))?;
+    } = spawn_guarded(program, args, cwd, feed_newlines)
+        .map_err(|e| format!("cannot run {program}: {e}"))?;
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -1119,8 +1225,7 @@ fn run_make(
     }
     if !status.success() {
         return Err(format!(
-            "make {} failed ({}). See the log for the first error.",
-            args.join(" "),
+            "{label} failed ({}). See the log for the first error.",
             status
                 .code()
                 .map(|c| format!("exit {c}"))

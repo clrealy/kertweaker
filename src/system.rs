@@ -1,6 +1,7 @@
 //! Host inspection: what machine are we building for, and can we build at all.
 
 use crate::json::Json;
+use crate::platform::Platform;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -12,6 +13,10 @@ pub struct ToolSpec {
     pub deb: Option<&'static str>,
     pub rpm: Option<&'static str>,
     pub arch: Option<&'static str>,
+    /// The Homebrew formula, on Darwin. `None` where the tool is part of macOS
+    /// or of Xcode, which is most of them - no package manager installs those,
+    /// so the install line leaves them out and the warning says what to do.
+    pub brew: Option<&'static str>,
     /// A normal build fails without it.
     pub required: bool,
     /// Set when the tool is only needed for one output format (`deb`, `rpm`).
@@ -19,12 +24,13 @@ pub struct ToolSpec {
 }
 
 impl ToolSpec {
-    /// The package that ships this tool on the given distro family.
+    /// The package that ships this tool on the given package family.
     pub fn package(&self, family: &str) -> Option<&'static str> {
         match family {
             "deb" => self.deb,
             "rpm" => self.rpm,
             "arch" => self.arch,
+            "brew" => self.brew,
             _ => None,
         }
     }
@@ -47,9 +53,31 @@ const fn spec(
         deb: Some(deb),
         rpm: Some(rpm),
         arch: Some(arch),
+        brew: None,
         required,
         output,
     }
+}
+
+/// A tool an XNU build needs. `brew` is the Homebrew formula, or `None` when
+/// the tool comes with macOS or with Xcode.
+const fn mac(tool: S, why: S, brew: Option<S>, required: bool, output: Option<S>) -> ToolSpec {
+    ToolSpec {
+        tool,
+        why,
+        deb: None,
+        rpm: None,
+        arch: None,
+        brew,
+        required,
+        output,
+    }
+}
+const fn mac_required(tool: S, why: S) -> ToolSpec {
+    mac(tool, why, None, true, None)
+}
+const fn mac_optional(tool: S, why: S) -> ToolSpec {
+    mac(tool, why, None, false, None)
 }
 /// Every kernel build needs it.
 const fn required(tool: S, why: S, deb: S, rpm: S, arch: S) -> ToolSpec {
@@ -93,6 +121,35 @@ pub const BUILD_TOOLS: &[ToolSpec] = &[
     only_for("deb", "rsync", "copies headers into the .deb", "rsync", "rsync", "rsync"),
     only_for("rpm", "rpmbuild", "builds .rpm packages", "rpm", "rpm-build", "rpm-tools"),
 ];
+
+/// What an XNU build needs on the PATH.
+///
+/// Almost all of it comes with macOS or with Xcode rather than from a package
+/// manager, which is why most entries have no Homebrew formula: the fix for a
+/// missing `xcodebuild` is installing Xcode, not `brew install`.
+#[rustfmt::skip]
+pub const DARWIN_BUILD_TOOLS: &[ToolSpec] = &[
+    mac_required("make", "drives the XNU makefiles (Xcode command line tools)"),
+    mac_required("clang", "compiles the kernel (Xcode command line tools)"),
+    mac_required("xcrun", "locates the SDK and toolchain (Xcode command line tools)"),
+    mac_required("xcodebuild", "builds the dtrace project XNU links against (full Xcode)"),
+    mac_required("tar", "unpacks XNU source archives"),
+    mac_required("sysctl", "reads and sets runtime tunables"),
+    mac_optional("nvram", "reads and sets boot-args"),
+    mac_optional("csrutil", "reports whether System Integrity Protection is on"),
+    mac_optional("kmutil", "rebuilds the boot caches when installing a kernel"),
+    mac_optional("ctfconvert", "built from the dtrace project; XNU will not link without it"),
+    mac("git", "fetches XNU and its dependency projects", Some("git"), false, None),
+    mac("curl", "downloads source archives", Some("curl"), false, None),
+];
+
+/// The tools the given platform's kernel build needs.
+pub fn build_tools(platform: Platform) -> &'static [ToolSpec] {
+    match platform {
+        Platform::Linux => BUILD_TOOLS,
+        Platform::Darwin => DARWIN_BUILD_TOOLS,
+    }
+}
 
 /// Headers with no binary to probe for, so they are always in the install line.
 const EXTRA_PACKAGES: &[(&str, &[&str])] = &[
@@ -144,8 +201,32 @@ pub fn os_release() -> BTreeMap<String, String> {
     map
 }
 
-/// `deb`, `rpm`, `arch` or `unknown`.
+/// The package family of the machine we are running on.
+///
+/// `deb`, `rpm`, `arch`, `brew` or `unknown`.
 pub fn package_family() -> &'static str {
+    package_family_for(crate::platform::host())
+}
+
+/// The package family that applies to a *platform*, which is not always the
+/// host's.
+///
+/// It matters for `doctor --platform darwin` run on Linux: without this, the
+/// Darwin report would be built against dpkg or rpm and would suggest
+/// installing Linux kernel headers, which is nonsense for an XNU build.
+pub fn package_family_for(platform: Platform) -> &'static str {
+    if platform == Platform::Darwin {
+        // Homebrew is the only package manager a Mac is likely to have, and
+        // without it there is nothing to suggest. Nothing else here is a
+        // package anyway: it comes with macOS or with Xcode.
+        return match (platform.is_host(), which("brew").is_some()) {
+            (true, true) => "brew",
+            _ => "unknown",
+        };
+    }
+    if !platform.is_host() {
+        return "unknown";
+    }
     if which("dpkg").is_some() {
         return "deb";
     }
@@ -335,8 +416,13 @@ pub struct ToolStatus {
     pub path: Option<PathBuf>,
 }
 
+/// What the host platform's build needs, and what is actually installed.
 pub fn tool_report() -> Vec<ToolStatus> {
-    BUILD_TOOLS
+    tool_report_for(crate::platform::host())
+}
+
+pub fn tool_report_for(platform: Platform) -> Vec<ToolStatus> {
+    build_tools(platform)
         .iter()
         .map(|spec| {
             let path = which(spec.tool);
@@ -357,7 +443,11 @@ pub struct Packages {
 }
 
 pub fn missing_packages(report: &[ToolStatus]) -> Packages {
-    let family = package_family();
+    missing_packages_in(package_family(), report)
+}
+
+/// As [`missing_packages`], for a named package family.
+pub fn missing_packages_in(family: &'static str, report: &[ToolStatus]) -> Packages {
     let mut missing_required = Vec::new();
     let mut missing_optional = Vec::new();
     let mut pkgs: Vec<&str> = Vec::new();
@@ -399,6 +489,8 @@ pub fn install_prefix(family: &str) -> Option<&'static str> {
         "deb" => Some("sudo apt install -y"),
         "rpm" => Some("sudo dnf install -y"),
         "arch" => Some("sudo pacman -S --needed"),
+        // Homebrew refuses to run as root, on purpose.
+        "brew" => Some("brew install"),
         _ => None,
     }
 }

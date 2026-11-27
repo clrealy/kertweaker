@@ -3,11 +3,11 @@ name = "kertweaker"
 version = "0.2.0"
 edition = "2021"
 rust-version = "1.74"
-description = "Tweak a Linux kernel from a GUI and build it for your own machine"
+description = "Tweak a Linux or Darwin kernel from a GUI and build it for your own machine"
 license = "MIT"
 repository = "https://github.com/clrealy/kertweaker"
 readme = "README.md"
-keywords = ["linux", "kernel", "kconfig", "build", "gui"]
+keywords = ["linux", "darwin", "kernel", "sysctl", "kconfig"]
 categories = ["command-line-utilities"]
 
 # No dependencies, on purpose: kertweaker is a single std-only binary, so it
